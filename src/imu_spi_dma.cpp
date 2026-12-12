@@ -3,6 +3,17 @@
 
 namespace imu {
 
+namespace {
+// RM0090: TEIF and CTEIF occupy the same bits in LISR and LIFCR.
+constexpr uint32_t kDmaErrorFlags = DMA_LIFCR_CTEIF0 | DMA_LIFCR_CTEIF3;
+constexpr uint32_t kTransferErrorInterruptEnable = 1UL << 2; // DMA_SxCR.TEIE
+constexpr uint32_t kClearHalfTransferFlags = (1UL << 4) | (1UL << 26); // CHTIF0, CHTIF3
+constexpr uint32_t kClearDmaFlags =
+    kDmaErrorFlags | kClearHalfTransferFlags |
+    DMA_LIFCR_CTCIF0 | DMA_LIFCR_CDMEIF0 | DMA_LIFCR_CFEIF0 |
+    DMA_LIFCR_CTCIF3 | DMA_LIFCR_CDMEIF3 | DMA_LIFCR_CFEIF3;
+}
+
 Spi1DmaDriver& Spi1DmaDriver::instance() noexcept {
     static Spi1DmaDriver inst;
     return inst;
@@ -16,11 +27,11 @@ void Spi1DmaDriver::csHigh() noexcept {
     GPIOA->BSRR = (1UL << 4U);         // Set PA4
 }
 
-void Spi1DmaDriver::disableStreamAndWait(void* stream_ptr) noexcept {
-    auto* stream = static_cast<DMA_Stream_TypeDef*>(stream_ptr);
-    stream->CR &= ~DMA_SxCR_EN;
-    while ((stream->CR & DMA_SxCR_EN) != 0U) {
-        // Wait until hardware clears EN bit before reconfiguring NDTR/M0AR
+void Spi1DmaDriver::disableStreamsAndWait() noexcept {
+    DMA2_Stream3->CR &= ~DMA_SxCR_EN;
+    DMA2_Stream0->CR &= ~DMA_SxCR_EN;
+    while (((DMA2_Stream3->CR & DMA_SxCR_EN) != 0U) ||
+           ((DMA2_Stream0->CR & DMA_SxCR_EN) != 0U)) {
     }
 }
 
@@ -56,14 +67,14 @@ void Spi1DmaDriver::init(uint8_t first_reg_addr) noexcept {
     SPI1->CR1 |= SPI_CR1_SPE;
 
     // 4. Configure DMA2 Stream 0 (Channel 3 -> SPI1_RX) & Stream 3 (Channel 3 -> SPI1_TX)
-    disableStreamAndWait(DMA2_Stream0);
-    disableStreamAndWait(DMA2_Stream3);
+    disableStreamsAndWait();
+    DMA2->LIFCR = kClearDmaFlags;
 
     DMA2_Stream0->PAR  = reinterpret_cast<uint32_t>(&SPI1->DR);
     DMA2_Stream0->M0AR = reinterpret_cast<uint32_t>(rx_buf_.data());
     DMA2_Stream0->CR   = (3UL << DMA_SxCR_CHSEL_Pos) |
                          (2UL << DMA_SxCR_PL_Pos)    | // High priority
-                         DMA_SxCR_MINC               |
+                         DMA_SxCR_MINC | kTransferErrorInterruptEnable |
                          DMA_SxCR_TCIE;                // RX Transfer Complete IRQ
 
     DMA2_Stream3->PAR  = reinterpret_cast<uint32_t>(&SPI1->DR);
@@ -71,7 +82,7 @@ void Spi1DmaDriver::init(uint8_t first_reg_addr) noexcept {
     DMA2_Stream3->CR   = (3UL << DMA_SxCR_CHSEL_Pos) |
                          (1UL << DMA_SxCR_PL_Pos)    |
                          (1UL << DMA_SxCR_DIR_Pos)   | // Memory-to-peripheral
-                         DMA_SxCR_MINC;
+                         DMA_SxCR_MINC | kTransferErrorInterruptEnable;
 
     // 5. Configure EXTI0 on PA0 (rising edge DRDY)
     SYSCFG->EXTICR[0] &= ~0x000FUL; // Map EXTI0 to PA0
@@ -79,9 +90,11 @@ void Spi1DmaDriver::init(uint8_t first_reg_addr) noexcept {
     EXTI->PR    = EXTI_PR_PR0;
     EXTI->IMR  |= EXTI_IMR_MR0;
 
-    // 6. Enable NVIC interrupts (DMA RX higher priority than DRDY EXTI)
-    NVIC_SetPriority(DMA2_Stream0_IRQn, 1U);
+    // Serialize burst setup, abort and completion across the three handlers.
+    NVIC_SetPriority(DMA2_Stream0_IRQn, 2U);
     NVIC_EnableIRQ(DMA2_Stream0_IRQn);
+    NVIC_SetPriority(DMA2_Stream3_IRQn, 2U);
+    NVIC_EnableIRQ(DMA2_Stream3_IRQn);
 
     NVIC_SetPriority(EXTI0_IRQn, 2U);
     NVIC_EnableIRQ(EXTI0_IRQn);
@@ -96,12 +109,10 @@ void Spi1DmaDriver::onDrdyInterrupt() noexcept {
         return; // Previous DMA burst still in flight
     }
 
-    disableStreamAndWait(DMA2_Stream0);
-    disableStreamAndWait(DMA2_Stream3);
+    disableStreamsAndWait();
 
     // Clear all DMA2 Stream 0 and Stream 3 interrupt flags before enabling
-    DMA2->LIFCR = DMA_LIFCR_CTCIF0 | DMA_LIFCR_CTEIF0 | DMA_LIFCR_CDMEIF0 | DMA_LIFCR_CFEIF0 |
-                  DMA_LIFCR_CTCIF3 | DMA_LIFCR_CTEIF3 | DMA_LIFCR_CDMEIF3 | DMA_LIFCR_CFEIF3;
+    DMA2->LIFCR = kClearDmaFlags;
 
     // Drain any stale byte in SPI1->DR
     if ((SPI1->SR & SPI_SR_RXNE) != 0U) {
@@ -119,8 +130,28 @@ void Spi1DmaDriver::onDrdyInterrupt() noexcept {
     DMA2_Stream3->CR |= DMA_SxCR_EN;
 }
 
+void Spi1DmaDriver::onDmaErrorInterrupt() noexcept {
+    if ((DMA2->LISR & kDmaErrorFlags) == 0U) {
+        return;
+    }
+    disableStreamsAndWait();
+    DMA2->LIFCR = kClearDmaFlags;
+    while ((SPI1->SR & SPI_SR_BSY) != 0U) {
+    }
+    csHigh();
+    // Discard the last byte and clear any SPI overrun (DR read followed by SR read).
+    (void)SPI1->DR;
+    (void)SPI1->SR;
+    busy_.store(false, std::memory_order_release);
+}
+
 void Spi1DmaDriver::onDmaRxCompleteInterrupt() noexcept {
-    if ((DMA2->LISR & DMA_LISR_TCIF0) == 0U) {
+    const uint32_t status = DMA2->LISR;
+    if ((status & kDmaErrorFlags) != 0U) {
+        onDmaErrorInterrupt();
+        return;
+    }
+    if ((status & DMA_LISR_TCIF0) == 0U) {
         return;
     }
     DMA2->LIFCR = DMA_LIFCR_CTCIF0 | DMA_LIFCR_CTCIF3;
@@ -172,4 +203,8 @@ extern "C" void EXTI0_IRQHandler(void) {
 
 extern "C" void DMA2_Stream0_IRQHandler(void) {
     imu::Spi1DmaDriver::instance().onDmaRxCompleteInterrupt();
+}
+
+extern "C" void DMA2_Stream3_IRQHandler(void) {
+    imu::Spi1DmaDriver::instance().onDmaErrorInterrupt();
 }
