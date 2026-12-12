@@ -5,11 +5,57 @@
 #include <cstddef>
 #include <cstdint>
 
+// =============================================================================
+//  Драйвер IMU по SPI1 + DMA2 для STM32F405 (навчальний приклад)
+// =============================================================================
+//
+//  Що робить цей драйвер
+//  ---------------------
+//  Інерційний датчик (IMU, наприклад MPU-6000/6500/9250) після кожного нового
+//  вимірювання піднімає лінію DRDY ("data ready"). Ми хочемо, щоб процесор
+//  при цьому НЕ витрачав час у циклі очікування, а дані самі "приїжджали"
+//  у пам'ять. Для цього поєднуються три апаратні блоки STM32:
+//
+//    1. EXTI  — контролер зовнішніх переривань. Фронт на піні PA0 (DRDY)
+//               породжує переривання EXTI0_IRQHandler.
+//    2. SPI1  — послідовний інтерфейс, яким ми читаємо регістри датчика.
+//    3. DMA2  — контролер прямого доступу до пам'яті. Він сам переносить
+//               байти між регістром даних SPI1->DR та нашими буферами,
+//               поки ядро Cortex-M4 робить щось інше (або спить у WFI).
+//
+//  Один "burst" (пакетне читання) складається з 15 байтів:
+//    байт 0      — адреса першого регістра (0x3B) зі встановленим бітом 0x80
+//                  ("читання"). Датчик у відповідь на цей байт нічого
+//                  корисного не надсилає, тому rx_buf_[0] ігнорується.
+//    байти 1..14 — 7 значень int16 у порядку big-endian:
+//                  Accel X, Y, Z, Temp, Gyro X, Y, Z.
+//
+//  Ланцюжок подій на кожне вимірювання
+//  ------------------------------------
+//    DRDY (PA0, фронт) -> EXTI0_IRQHandler -> onDrdyInterrupt()
+//       -> опускаємо CS, запускаємо два DMA-потоки (TX і RX)
+//       -> DMA сам ганяє 15 байтів через SPI1
+//    DMA2 Stream0 "Transfer Complete" -> DMA2_Stream0_IRQHandler
+//       -> onDmaRxCompleteInterrupt(): піднімаємо CS, розбираємо rx_buf_
+//          у структуру latest_sample_, виставляємо прапорець has_new_sample_
+//    Головний цикл (main.cpp) -> tryReadLatest() забирає готовий зразок.
+//
+//  Якщо під час передачі сталася помилка DMA (transfer error), спрацьовує
+//  DMA2_Stream0_IRQHandler або DMA2_Stream3_IRQHandler -> onDmaErrorInterrupt(),
+//  який повертає апаратуру у вихідний стан. Без цього драйвер міг "зависнути"
+//  назавжди (див. коментар до busy_ нижче і до onDmaErrorInterrupt у .cpp).
+// =============================================================================
+
 namespace imu {
 
-// 1 command byte + 14 payload bytes (Accel XYZ, Temp, Gyro XYZ)
+// 1 байт команди + 14 байтів корисних даних (Accel XYZ, Temp, Gyro XYZ).
+// `inline constexpr` у заголовку означає: одна константа на всю програму,
+// без порушення правила одного визначення (ODR).
 inline constexpr std::size_t kBurstTransferLen = 15U;
 
+// "Сирий" зразок з датчика. Значення не масштабовані (не переведені у g або
+// градуси/с) — це робить код вищого рівня. Поле sequence збільшується на 1
+// з кожним успішним burst, тому споживач може помітити пропущені кадри.
 struct ImuRawSample {
     int16_t accel_x{0};
     int16_t accel_y{0};
@@ -21,36 +67,82 @@ struct ImuRawSample {
     uint32_t sequence{0};
 };
 
+// Драйвер реалізовано як singleton: у мікроконтролері один SPI1 і один
+// набір DMA-потоків, тож другий екземпляр не має сенсу. Крім того, обробники
+// переривань — це звичайні C-функції без параметрів, і їм потрібен спосіб
+// дістатися до об'єкта: саме для цього є статичний метод instance().
 class Spi1DmaDriver {
 public:
     static Spi1DmaDriver& instance() noexcept;
 
-    // Configures PA4 (CS), PA5/6/7 (SPI1), PA0 (EXTI0 DRDY), and DMA2 Stream0/Stream3
+    // Налаштовує PA4 (CS), PA5/6/7 (SPI1), PA0 (EXTI0 DRDY) і DMA2 Stream0/Stream3.
+    // first_reg_addr — адреса першого регістра датчика для burst-читання
+    // (0x3B = ACCEL_XOUT_H у сімействі MPU-60x0/9250).
     void init(uint8_t first_reg_addr = 0x3BU) noexcept;
 
-    // Triggered by EXTI0 DRDY interrupt to launch a 15-byte SPI1 DMA burst read
+    // Викликається з EXTI0_IRQHandler (фронт DRDY): запускає 15-байтовий
+    // SPI1 DMA burst. Працює у контексті переривання — має бути швидким.
     void onDrdyInterrupt() noexcept;
 
-    // Triggered by DMA2_Stream0 Transfer Complete interrupt
+    // Викликається з DMA2_Stream0_IRQHandler після того, як RX-потік прийняв
+    // усі 15 байтів ("Transfer Complete"). Розбирає буфер у latest_sample_.
     void onDmaRxCompleteInterrupt() noexcept;
+
+    // Обробка помилки DMA (прапорець TEIF на Stream0 або Stream3).
+    // Викликається з DMA2_Stream3_IRQHandler напряму, а також з
+    // onDmaRxCompleteInterrupt(), якщо той побачив прапорець помилки.
+    // Додано під час ревю: раніше помилка DMA назавжди блокувала драйвер.
     void onDmaErrorInterrupt() noexcept;
 
-    // Non-blocking consumer read from main loop
+    // Неблокуюче читання останнього зразка з головного циклу.
+    // Повертає true і заповнює `out`, якщо з часу попереднього виклику
+    // з'явився новий кадр; інакше повертає false, не чекаючи.
     bool tryReadLatest(ImuRawSample& out) noexcept;
 
 private:
+    // Конструктор приватний: створити об'єкт можна лише через instance().
+    // `= default` разом з ініціалізаторами полів нижче робить конструктор
+    // constexpr-сумісним, тож компілятор може ініціалізувати singleton ще на
+    // етапі компіляції, без коду ініціалізації під час виконання.
     Spi1DmaDriver() = default;
 
+    // Програмне керування лінією Chip Select (PA4). SPI1 у режимі "software
+    // NSS", бо апаратний NSS на STM32F4 незручний для burst-транзакцій.
     static void csLow() noexcept;
     static void csHigh() noexcept;
+
+    // Зупиняє обидва DMA-потоки (TX, потім RX) і чекає, поки апаратура
+    // підтвердить зупинку скиданням біта EN. Після ревю замінила дві окремі
+    // послідовні зупинки — див. пояснення у .cpp.
     static void disableStreamsAndWait() noexcept;
 
+    // Буфери, з якими працює DMA. Важливо:
+    //   * вони живуть у звичайній SRAM (секція .bss), а не у CCM RAM —
+    //     DMA на STM32F4 не має доступу до CCM;
+    //   * alignas(4) не обов'язковий для побайтового DMA, але не шкодить і
+    //     дозволяє при потребі перейти на 32-бітні переноси.
     alignas(4) std::array<uint8_t, kBurstTransferLen> tx_buf_{};
     alignas(4) std::array<uint8_t, kBurstTransferLen> rx_buf_{};
 
+    // Останній розібраний зразок. Пише ТІЛЬКИ обробник DMA2_Stream0,
+    // читає головний цикл у tryReadLatest() під забороною цього переривання.
     ImuRawSample latest_sample_{};
+
+    // busy_ == true, поки burst "у польоті" (від запуску DMA до TC або помилки).
+    // Захищає від повторного запуску DMA, якщо DRDY прийшов надто рано.
+    // Ключовий момент ревю: кожна гілка, яка виставляє busy_ = true, МУСИТЬ
+    // мати гарантований шлях назад у false — інакше драйвер зависає назавжди.
+    // Раніше такого шляху не було для помилки DMA; тепер його дає
+    // onDmaErrorInterrupt().
     std::atomic<bool> busy_{false};
+
+    // has_new_sample_ — прапорець "є новий кадр" між ISR та головним циклом.
+    // std::atomic потрібен не для "атомарності байта" (на Cortex-M запис байта
+    // і так атомарний), а щоб компілятор не кешував значення у регістрі та
+    // не переставляв звернення до пам'яті навколо нього (memory_order).
     std::atomic<bool> has_new_sample_{false};
+
+    // Лічильник успішних burst для поля sequence.
     uint32_t sample_counter_{0};
 };
 
