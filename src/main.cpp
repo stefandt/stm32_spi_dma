@@ -11,10 +11,18 @@ int main() {
     volatile int32_t filtered_gyro_z = 0;
 
     while (true) {
-        if (imu_driver.tryReadLatest(sample)) {
+        __disable_irq();
+        const bool have_sample = imu_driver.tryReadLatest(sample);
+        if (!have_sample) {
+            // A pending IRQ wakes WFI and runs once interrupts are unmasked.
+            __DSB();
+            __WFI();
+        }
+        __enable_irq();
+
+        if (have_sample) {
             // Replace with your attitude estimator / sensor fusion pipeline
             filtered_gyro_z = (filtered_gyro_z * 3 + sample.gyro_z) / 4;
         }
-        __WFI();
     }
 }
