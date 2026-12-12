@@ -33,6 +33,7 @@ public:
 
     // Triggered by DMA2_Stream0 Transfer Complete interrupt
     void onDmaRxCompleteInterrupt() noexcept;
+    void onDmaErrorInterrupt() noexcept;
 
     // Non-blocking consumer read from main loop
     bool tryReadLatest(ImuRawSample& out) noexcept;
@@ -42,7 +43,7 @@ private:
 
     static void csLow() noexcept;
     static void csHigh() noexcept;
-    static void disableStreamAndWait(void* stream_ptr) noexcept;
+    static void disableStreamsAndWait() noexcept;
 
     alignas(4) std::array<uint8_t, kBurstTransferLen> tx_buf_{};
     alignas(4) std::array<uint8_t, kBurstTransferLen> rx_buf_{};

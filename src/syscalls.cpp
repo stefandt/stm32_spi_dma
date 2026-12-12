@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <cstdint>
 #include <sys/stat.h>
 
@@ -6,14 +7,22 @@ extern "C" {
 void* _sbrk(int incr) {
     extern char _end;
     extern char _estack;
-    static char* heap_end = &_end;
+    extern char _Min_Stack_Size;
+    // The address of this absolute linker symbol is the stack reservation in bytes.
+    const auto heap_limit = reinterpret_cast<uintptr_t>(&_estack) -
+                            reinterpret_cast<uintptr_t>(&_Min_Stack_Size);
+    const auto heap_start = reinterpret_cast<uintptr_t>(&_end);
+    static uintptr_t heap_end = reinterpret_cast<uintptr_t>(&_end);
 
-    char* prev_heap_end = heap_end;
-    if (heap_end + incr > &_estack) {
+    // Widen before adding so even INT_MIN and INT_MAX are checked before narrowing.
+    const int64_t next = static_cast<int64_t>(heap_end) + incr;
+    if (next < static_cast<int64_t>(heap_start) || next > static_cast<int64_t>(heap_limit)) {
+        errno = ENOMEM;
         return reinterpret_cast<void*>(-1);
     }
-    heap_end += incr;
-    return prev_heap_end;
+    void* previous = reinterpret_cast<void*>(heap_end);
+    heap_end = static_cast<uintptr_t>(next);
+    return previous;
 }
 
 int _close(int) { return -1; }
